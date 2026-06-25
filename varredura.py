@@ -20,12 +20,17 @@ Uso:
     uv run varredura.py --no-dedup         # mostra pais e filhos (sem dedup)
     uv run varredura.py --find venv        # busca todos os diretórios 'venv'
     uv run varredura.py --find-dev         # busca venv/.venv/node_modules/...
+    uv run varredura.py --exclude ~/Music  # ignora caminhos customizados
+    uv run varredura.py --export out.json  # exporta resultado em JSON
+    uv run varredura.py --export out.csv   # exporta resultado em CSV
 """
 
+import csv
+import json
 import os
 import shutil
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Optional
 
@@ -51,7 +56,7 @@ console = Console()
 # Diretórios que causam dupla contagem ou não devem ser varridos.
 # No macOS, /System/Volumes contém firmlinks para /Users, /Applications etc.,
 # então varrê-lo junto com / causaria dupla contagem de tudo.
-SKIP_PATHS: frozenset[str] = frozenset({
+DEFAULT_SKIP_PATHS: frozenset[str] = frozenset({
     "/dev",
     "/proc",
     "/sys",
@@ -65,6 +70,9 @@ SKIP_PATHS: frozenset[str] = frozenset({
     "/.MobileBackups",
     "/.PKInstallSandboxManager",
 })
+
+# Preenchido em runtime com --exclude
+_skip_paths: set[str] = set(DEFAULT_SKIP_PATHS)
 
 CATEGORY_ICONS: dict[str, str] = {
     "Applications": "📦",
@@ -94,13 +102,28 @@ CATEGORY_ICONS: dict[str, str] = {
     "lm_studio":    "🤖",
 }
 
+# Categorias de limpeza segura: nome do diretório → comando sugerido
+CLEANUP_HINTS: dict[str, str] = {
+    ".npm":          "npm cache clean --force",
+    "_npx":          "rm -rf ~/.npm/_npx",
+    "Caches":        "# apague subdiretórios de apps específicos em ~/Library/Caches",
+    "__pycache__":   "find . -type d -name __pycache__ -prune -exec rm -rf {} +",
+    "venv":          "rm -rf <caminho>  # recrie com: python -m venv venv",
+    ".venv":         "rm -rf <caminho>  # recrie com: python -m venv .venv",
+    "node_modules":  "rm -rf <caminho>  # recrie com: npm install",
+    ".node_modules": "rm -rf <caminho>  # recrie com: npm install",
+    "DerivedData":   "rm -rf ~/Library/Developer/Xcode/DerivedData",
+    "Simulator":     "xcrun simctl delete unavailable",
+    ".gradle":       "rm -rf ~/.gradle/caches",
+    ".cache":        "# verifique o conteúdo antes — pode conter caches de uv, pip, etc.",
+}
+
 # ──────────────────────────────────────────────────────────────
 # Funções de varredura
 # ──────────────────────────────────────────────────────────────
 
 def _should_skip(path: str) -> bool:
-    """Verifica se um caminho deve ser ignorado."""
-    for skip in SKIP_PATHS:
+    for skip in _skip_paths:
         if path == skip or path.startswith(skip + "/"):
             return True
     return False
@@ -114,16 +137,15 @@ def _real_size(stat_result) -> int:
     """
     blocks = getattr(stat_result, "st_blocks", None)
     if blocks is not None:
-        return blocks * 512          # st_blocks é sempre em unidades de 512 bytes
-    return stat_result.st_size       # fallback para sistemas sem st_blocks
+        return blocks * 512
+    return stat_result.st_size
 
 
 def _dir_size_recursive(path: str) -> tuple[int, int]:
     """
     Retorna (espaço_real_em_disco_bytes, contagem_arquivos) de forma recursiva.
-    - Usa blocos reais (st_blocks) em vez do tamanho lógico (st_size), evitando
-      inflação por arquivos esparsos como Docker.raw ou Time Machine.
-    - Respeita SKIP_PATHS para evitar dupla contagem de firmlinks macOS.
+    - Usa blocos reais (st_blocks) em vez do tamanho lógico (st_size).
+    - Respeita _skip_paths para evitar dupla contagem de firmlinks macOS.
     - Não segue symlinks.
     """
     total_size = 0
@@ -151,10 +173,6 @@ def _dir_size_recursive(path: str) -> tuple[int, int]:
 
 
 def _list_large_files(path: str, min_bytes: int = 0, top: int = 20) -> list[dict]:
-    """
-    Lista os maiores arquivos diretos em `path` (sem recursão).
-    Usado quando não há subdiretórios para mostrar.
-    """
     files = []
     try:
         with os.scandir(path) as it:
@@ -183,7 +201,7 @@ def _list_large_files(path: str, min_bytes: int = 0, top: int = 20) -> list[dict
 def find_named_dirs(root: str, names: set[str], progress, task_id) -> list[dict]:
     """
     Varre recursivamente `root` procurando diretórios cujo nome esteja em `names`.
-    Não entra dentro dos diretórios encontrados (evita contagem aninhada).
+    Não entra dentro dos encontrados para evitar contagem aninhada.
     """
     results: list[dict] = []
     lock = threading.Lock()
@@ -216,7 +234,6 @@ def find_named_dirs(root: str, names: set[str], progress, task_id) -> list[dict]
                         "size":  size,
                         "files": files,
                     })
-                # Não entra dentro: evita contar sub-venvs ou node_modules aninhados
             else:
                 _walk(entry.path)
 
@@ -227,7 +244,7 @@ def find_named_dirs(root: str, names: set[str], progress, task_id) -> list[dict]
 def scan_path(root: str, depth: int, progress, task_id) -> list[dict]:
     """
     Varre `root` até `depth` níveis.
-    Retorna lista de {path, name, size, files, depth}.
+    Paralela nos dois primeiros níveis para máxima velocidade.
     """
     results: list[dict] = []
     lock = threading.Lock()
@@ -243,33 +260,37 @@ def scan_path(root: str, depth: int, progress, task_id) -> list[dict]:
                 "depth": current_depth,
             })
 
-    def _scan(path: str, current_depth: int) -> None:
+    def _collect_dirs(path: str, current_depth: int) -> list:
+        """Coleta subdiretórios sem medir tamanho (rápido)."""
         if current_depth > depth or _should_skip(path):
-            return
+            return []
         try:
             entries = list(os.scandir(path))
         except (PermissionError, OSError):
-            return
-
-        subdirs = [
+            return []
+        return [
             e for e in entries
             if not e.is_symlink()
             and e.is_dir(follow_symlinks=False)
             and not _should_skip(e.path)
         ]
 
-        # Paralela no primeiro nível para velocidade
-        if current_depth == 0 and len(subdirs) > 1:
-            def _scan_top(entry):
-                progress.update(
-                    task_id,
-                    description=f"[cyan]Varrendo[/] [dim]{_shorten(entry.path, 55)}[/dim]",
-                )
-                _record(entry.path, entry.name, current_depth + 1)
-                _scan(entry.path, current_depth + 1)
+    def _scan(path: str, current_depth: int) -> None:
+        subdirs = _collect_dirs(path, current_depth)
 
-            with ThreadPoolExecutor(max_workers=min(8, len(subdirs))) as pool:
-                list(pool.map(_scan_top, subdirs))
+        # Paralela nos dois primeiros níveis para velocidade
+        if current_depth <= 1 and len(subdirs) > 1:
+            futures = []
+            with ThreadPoolExecutor(max_workers=min(12, len(subdirs))) as pool:
+                for entry in subdirs:
+                    progress.update(
+                        task_id,
+                        description=f"[cyan]Varrendo[/] [dim]{_shorten(entry.path, 55)}[/dim]",
+                    )
+                    futures.append(pool.submit(_record, entry.path, entry.name, current_depth + 1))
+                    futures.append(pool.submit(_scan, entry.path, current_depth + 1))
+                for f in as_completed(futures):
+                    f.result()
         else:
             for entry in subdirs:
                 progress.update(
@@ -284,12 +305,7 @@ def scan_path(root: str, depth: int, progress, task_id) -> list[dict]:
 
 
 def _remove_ancestor_overlap(results: list[dict]) -> list[dict]:
-    """
-    Remove diretórios que são ancestrais de outros diretórios na mesma lista.
-    Mantém os mais específicos (mais profundos).
-
-    Exemplo: se /Users e /Users/gabriel estão na lista, /Users é removido.
-    """
+    """Remove diretórios ancestrais quando seus filhos já estão na lista."""
     all_paths = {r["path"] for r in results}
     return [
         r for r in results
@@ -298,6 +314,72 @@ def _remove_ancestor_overlap(results: list[dict]) -> list[dict]:
             for p in all_paths
         )
     ]
+
+
+# ──────────────────────────────────────────────────────────────
+# Exportação
+# ──────────────────────────────────────────────────────────────
+
+def _export(results: list[dict], path: str) -> None:
+    out = Path(path)
+    if out.suffix.lower() == ".csv":
+        with open(out, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=["path", "name", "size_bytes", "size_human", "files"])
+            writer.writeheader()
+            for r in results:
+                writer.writerow({
+                    "path":       r["path"],
+                    "name":       r["name"],
+                    "size_bytes": r["size"],
+                    "size_human": humanize.naturalsize(r["size"], binary=True),
+                    "files":      r.get("files", 0),
+                })
+    else:
+        payload = [
+            {
+                "path":       r["path"],
+                "name":       r["name"],
+                "size_bytes": r["size"],
+                "size_human": humanize.naturalsize(r["size"], binary=True),
+                "files":      r.get("files", 0),
+            }
+            for r in results
+        ]
+        with open(out, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+    console.print(f"[dim]💾  Exportado para[/dim] [cyan]{out.resolve()}[/cyan]\n")
+
+
+# ──────────────────────────────────────────────────────────────
+# Sugestões de limpeza inteligentes
+# ──────────────────────────────────────────────────────────────
+
+def _print_cleanup_hints(results: list[dict]) -> None:
+    found_hints: list[tuple[str, str, int]] = []  # (nome, comando, tamanho)
+    for r in results:
+        hint = CLEANUP_HINTS.get(r["name"])
+        if hint:
+            cmd = hint.replace("<caminho>", r["path"])
+            found_hints.append((r["name"], cmd, r["size"]))
+
+    if not found_hints:
+        return
+
+    lines = []
+    for name, cmd, size in found_hints:
+        sz = humanize.naturalsize(size, binary=True)
+        lines.append(
+            f"  {_icon(name)} [bold]{name}[/bold] [dim]({sz})[/dim]\n"
+            f"     [red]{cmd}[/red]"
+        )
+
+    console.print(Panel(
+        "\n\n".join(lines),
+        title="[bold]🧹  Sugestões de limpeza",
+        border_style="yellow",
+        padding=(0, 2),
+    ))
+    console.print()
 
 
 # ──────────────────────────────────────────────────────────────
@@ -361,17 +443,22 @@ def _size_color(size: int) -> str:
 @app.command()
 def main(
     path: Optional[str] = typer.Argument(None, help="Caminho para varrer (padrão: ~)"),
-    top: int       = typer.Option(20,      "--top",        "-n", help="Quantidade de diretórios a exibir"),
-    depth: int     = typer.Option(3,       "--depth",      "-d", help="Profundidade da varredura"),
-    min_size: str  = typer.Option("10MB",  "--min",        "-m", help="Tamanho mínimo (ex: 100MB, 1GB)"),
-    sort_files: bool    = typer.Option(False, "--sort-files", "-f", help="Ordena por nº de arquivos"),
-    no_dedup: bool      = typer.Option(False, "--no-dedup",         help="Mostra pais e filhos sem deduplicar"),
-    find: Optional[str] = typer.Option(None,  "--find",       "-F",
-        help="Busca diretórios por nome (vírgula p/ múltiplos, ex: venv,node_modules)"),
-    find_dev: bool      = typer.Option(False, "--find-dev",
-        help="Atalho: busca venv, .venv, node_modules, .node_modules"),
+    top: int            = typer.Option(20,      "--top",        "-n", help="Quantidade de diretórios a exibir"),
+    depth: int          = typer.Option(3,       "--depth",      "-d", help="Profundidade da varredura"),
+    min_size: str       = typer.Option("10MB",  "--min",        "-m", help="Tamanho mínimo (ex: 100MB, 1GB)"),
+    sort_files: bool    = typer.Option(False,   "--sort-files", "-f", help="Ordena por nº de arquivos"),
+    no_dedup: bool      = typer.Option(False,   "--no-dedup",         help="Mostra pais e filhos sem deduplicar"),
+    find: Optional[str] = typer.Option(None,    "--find",       "-F", help="Busca diretórios por nome (vírgula p/ múltiplos)"),
+    find_dev: bool      = typer.Option(False,   "--find-dev",         help="Atalho: busca venv, .venv, node_modules, .node_modules"),
+    exclude: Optional[list[str]] = typer.Option(None, "--exclude", "-e", help="Caminhos a ignorar (pode repetir)"),
+    export: Optional[str]        = typer.Option(None, "--export",       help="Exporta resultado para .json ou .csv"),
 ) -> None:
     """🔍 Varre o Mac e mostra onde está ocupando mais espaço."""
+
+    # Registra exclusões customizadas globalmente
+    if exclude:
+        for ex in exclude:
+            _skip_paths.add(os.path.expanduser(ex.rstrip("/")))
 
     scan_root = os.path.expanduser(path or "~")
     if not os.path.isdir(scan_root):
@@ -419,12 +506,10 @@ def main(
         total_size = sum(f["size"] for f in found)
         max_sz     = found[0]["size"] or 1
 
-        # Agrupa por nome para o resumo
         by_name: dict[str, list] = {}
         for f in found:
             by_name.setdefault(f["name"], []).append(f)
 
-        # Tabela principal
         ftable = Table(
             title=f"  🔎  {len(found)} diretório(s) encontrado(s)",
             title_style="bold",
@@ -460,7 +545,6 @@ def main(
         console.print(ftable)
         console.print()
 
-        # Resumo por tipo
         summary_lines = []
         for name in sorted(by_name):
             group      = by_name[name]
@@ -483,19 +567,21 @@ def main(
         ))
         console.print()
 
-        console.print(
-            "[dim]💡  Para apagar com segurança (exemplo):[/dim]\n"
-            f"   [red]find {scan_root} -type d -name 'node_modules' -prune -exec rm -rf {{}} +[/red]\n"
-        )
+        _print_cleanup_hints(found)
+
+        if export:
+            _export(found, export)
+
         raise typer.Exit(0)
 
     # ── Cabeçalho ───────────────────────────────────────────────
     console.print()
+    excluded_note = f"   [dim]Excluindo:[/dim] [white]{', '.join(exclude)}[/white]" if exclude else ""
     console.print(Panel.fit(
         f"[bold cyan]🔍  Varredura de Espaço em Disco[/bold cyan]\n"
         f"[dim]Caminho:[/dim] [white]{scan_root}[/white]   "
         f"[dim]Profundidade:[/dim] [white]{depth}[/white]   "
-        f"[dim]Top:[/dim] [white]{top}[/white]",
+        f"[dim]Top:[/dim] [white]{top}[/white]{excluded_note}",
         border_style="bright_blue",
         padding=(0, 2),
     ))
@@ -534,10 +620,9 @@ def main(
         results = scan_path(scan_root, depth=depth, progress=progress, task_id=task_id)
 
     if not results:
-        # Sem subdiretórios: mostra os maiores arquivos diretamente
         large_files = _list_large_files(scan_root, min_bytes=min_bytes, top=top)
         if not large_files:
-            console.print("[yellow]⚠️  Nenhum subdiretório ou arquivo encontrado (sem permissão ou caminho vazio).[/yellow]\n")
+            console.print("[yellow]⚠️  Nenhum subdiretório ou arquivo encontrado.[/yellow]\n")
             raise typer.Exit(0)
 
         ftable = Table(
@@ -550,11 +635,11 @@ def main(
             padding=(0, 1),
             min_width=90,
         )
-        ftable.add_column("#",            style="dim", width=3,   justify="right")
-        ftable.add_column("Arquivo",      min_width=32, max_width=52, no_wrap=True)
-        ftable.add_column("Disco real",   width=12,                justify="right")
-        ftable.add_column("Tamanho lógico", width=14,             justify="right")
-        ftable.add_column("Proporção relativa", min_width=32)
+        ftable.add_column("#",                 style="dim", width=3,   justify="right")
+        ftable.add_column("Arquivo",           min_width=32, max_width=52, no_wrap=True)
+        ftable.add_column("Disco real",        width=12,                justify="right")
+        ftable.add_column("Tamanho lógico",    width=14,                justify="right")
+        ftable.add_column("Proporção relativa",min_width=32)
 
         max_sz = large_files[0]["size"] or 1
         for rank, f in enumerate(large_files, 1):
@@ -581,6 +666,10 @@ def main(
             border_style="dim", padding=(0, 2),
         ))
         console.print()
+
+        if export:
+            _export(large_files, export)
+
         raise typer.Exit(0)
 
     # ── Filtro, dedup e ordenação ────────────────────────────────
@@ -588,8 +677,6 @@ def main(
     sort_key = "files" if sort_files else "size"
     results.sort(key=lambda x: x[sort_key], reverse=True)
 
-    # Dedup: remove pais se seus filhos já estão na lista.
-    # Aplica ANTES de cortar pelo top N para que a lista final seja coerente.
     if not no_dedup:
         results = _remove_ancestor_overlap(results)
 
@@ -614,12 +701,12 @@ def main(
         padding=(0, 1),
         min_width=90,
     )
-    table.add_column("#",                 style="dim", width=3,              justify="right")
-    table.add_column("",                  width=2,                           justify="center")
-    table.add_column("Diretório",         min_width=28, max_width=48,        no_wrap=True)
-    table.add_column("Tamanho",           width=10,                          justify="right")
-    table.add_column("Arquivos",          width=9,                           justify="right")
-    table.add_column("Proporção relativa",min_width=36)
+    table.add_column("#",                  style="dim", width=3,              justify="right")
+    table.add_column("",                   width=2,                           justify="center")
+    table.add_column("Diretório",          min_width=28, max_width=48,        no_wrap=True)
+    table.add_column("Tamanho",            width=10,                          justify="right")
+    table.add_column("Arquivos",           width=9,                           justify="right")
+    table.add_column("Proporção relativa", min_width=36)
 
     for rank, item in enumerate(results_top, 1):
         val      = item[sort_key]
@@ -659,6 +746,11 @@ def main(
         "[dim]💡  Dica: aponte para um subdiretório para detalhar mais, ex:[/dim]\n"
         f"   [cyan]uv run varredura.py '{tip_path}' --depth 3[/cyan]\n"
     )
+
+    _print_cleanup_hints(results_top)
+
+    if export:
+        _export(results_top, export)
 
 
 if __name__ == "__main__":
